@@ -17,6 +17,7 @@
   ROOTS            扫描根目录，默认 /影视
   TMDB_API_KEY     可选，有 key 走官方 API，没有则抓网页
   DRY_RUN=1        只打印不改名
+  SETTLE_SEC       文件变动后多久才开始处理，默认 300 秒（5 分钟），0 表示不等待
 """
 import json
 import os
@@ -36,6 +37,8 @@ COOKIE = os.environ.get("QUARK_COOKIE", "").strip()
 ROOTS = [x.strip() for x in os.environ.get("ROOTS", "/影视").split(",") if x.strip()]
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DRY = os.environ.get("DRY_RUN", "") == "1"
+# 变动缓冲：文件最后变动不足这么多秒就先不动它，避免改名改到还在转存/上传的半截文件
+SETTLE = int(os.environ.get("SETTLE_SEC", "300") or 0)
 
 SKIP_WORDS = ("预告", "先导", "彩蛋", "幕后", "花絮")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -324,12 +327,28 @@ def pick_show(show, want_season, dates, periods):
     return best[2], best[1], best[3]
 
 
+def file_age(f):
+    """文件最后一次变动距今多少秒（夸克给的是毫秒时间戳）。拿不到返回 None。
+
+    注意：l_updated_at 是「转存前原文件的创建时间」，不能用来判断刚转存；
+    真正代表这次上传/转存动作的是 updated_at。
+    """
+    ts = f.get("updated_at") or f.get("l_updated_at")
+    try:
+        ts = int(ts)
+    except (TypeError, ValueError):
+        return None
+    if ts > 1e11:          # 毫秒
+        ts //= 1000
+    return max(0, int(time.time()) - ts)
+
+
 def process_folder(q, dirname, fid):
     files = [f for f in q.ls(fid) if not f.get("dir")]
     if not files:
         return 0
 
-    todo = []
+    todo, waiting = [], 0
     for f in files:
         fn = f["file_name"]
         if re.search(r"S\d{1,2}E\d{1,3}", fn, re.I):
@@ -338,7 +357,15 @@ def process_folder(q, dirname, fid):
             continue
         if not (file_date(fn) or file_period(fn)):
             continue
+        age = file_age(f)
+        if SETTLE > 0 and age is not None and age < SETTLE:
+            waiting += 1
+            log("[%s] 刚变动 %d 秒，还差 %d 秒才处理：%s"
+                % (dirname, age, SETTLE - age, fn))
+            continue
         todo.append(f)
+    if waiting:
+        log("[%s] %d 个文件还在缓冲期，下次运行再处理" % (dirname, waiting))
     if not todo:
         return 0
 
@@ -439,7 +466,10 @@ def main():
             continue
         for it in q.ls(rfid):
             if it.get("dir"):
-                total += process_folder(q, it["file_name"], it["fid"])
+                try:
+                    total += process_folder(q, it["file_name"], it["fid"])
+                except Exception as e:
+                    log("[%s] 处理出错，跳过这个目录：%r" % (it["file_name"], e))
             if _FAIL[0] >= 2:
                 break
         if _FAIL[0] >= 2:
