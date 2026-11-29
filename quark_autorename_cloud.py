@@ -21,12 +21,17 @@
 import json
 import os
 import re
+import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-API = "https://drive-pc.quark.cn/1/clouddrive"
+API_PC = "https://drive-pc.quark.cn/1/clouddrive"
+API_M = "https://drive-m.quark.cn/1/clouddrive"
+API_Q = "https://drive.quark.cn/1/clouddrive"
+API = API_PC
 COOKIE = os.environ.get("QUARK_COOKIE", "").strip()
 ROOTS = [x.strip() for x in os.environ.get("ROOTS", "/影视").split(",") if x.strip()]
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "").strip()
@@ -54,36 +59,77 @@ def http(url, data=None, headers=None, timeout=30):
 
 
 class Quark:
+    HOSTS = [(API_PC, "pc"), (API_M, "android"), (API_Q, "pc")]
+
     def __init__(self, cookie):
         self.h = {"Cookie": cookie, "User-Agent": UA,
                   "Referer": "https://pan.quark.cn/",
+                  "Origin": "https://pan.quark.cn",
+                  "Accept": "application/json, text/plain, */*",
+                  "Accept-Language": "zh-CN,zh;q=0.9",
+                  "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+                  "sec-ch-ua-mobile": "?0",
+                  "sec-ch-ua-platform": '"Windows"',
+                  "X-Requested-With": "XMLHttpRequest",
                   "Content-Type": "application/json"}
+        self.host = self.HOSTS[0]      # (域名, fr)
 
-    def _req(self, path, body=None):
+    def _req(self, path, params=None, body=None, verbose=False):
+        """按通道顺序试。GET 通常能通，POST 若被风控会挂到超时，就换下一个域名。"""
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(API + path, data=data, headers=self.h,
-                                     method="POST" if data else "GET")
-        with urllib.request.urlopen(req, timeout=25) as r:
-            return json.loads(r.read().decode())
+        order = [self.host] + [x for x in self.HOSTS if x[0] != self.host[0]]
+        for host, fr in order:
+            p = dict(params or {})
+            p.update({"pr": "ucpro", "fr": fr, "_t": int(time.time() * 1000)})
+            url = host + path + "?" + urllib.parse.urlencode(p)
+            req = urllib.request.Request(url, data=data, headers=self.h,
+                                         method="POST" if data else "GET")
+            try:
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    raw = r.read().decode("utf-8", "ignore")
+            except urllib.error.HTTPError as e:
+                try:
+                    b = e.read().decode("utf-8", "ignore")[:300]
+                except Exception:
+                    b = ""
+                log("    HTTP %s %s | %s" % (e.code, host.split("/")[2], b))
+                self.host = (host, fr)
+                return {"code": -1}
+            except (socket.timeout, TimeoutError):
+                log("    超时 15s：%s %s" % (host.split("/")[2], path))
+                continue
+            except Exception as e:
+                log("    网络异常 %s：%r" % (host.split("/")[2], e))
+                continue
+
+            if self.host != (host, fr):
+                log("    通道可用：%s" % host.split("/")[2])
+                self.host = (host, fr)
+            try:
+                d = json.loads(raw)
+            except Exception:
+                log("    返回非 JSON：%s" % raw[:200])
+                return {"code": -1}
+            if verbose:
+                log("    响应 code=%s message=%s"
+                    % (d.get("code"), d.get("message") or d.get("error") or ""))
+            return d
+        log("    所有通道都不通，放弃本次请求")
+        return {"code": -1}
 
     def ls(self, fid):
-        q = urllib.parse.urlencode({"pr": "ucpro", "fr": "pc", "pdir_fid": fid,
-                                    "_page": "1", "_size": "200", "_fetch_total": "1",
-                                    "_sort": "file_type:asc,updated_at:desc"})
-        try:
-            return (self._req("/file/sort?" + q).get("data") or {}).get("list") or []
-        except Exception:
-            return []
+        d = self._req("/file/sort", params={
+            "pdir_fid": fid, "_page": "1", "_size": "200",
+            "_fetch_total": "1", "_sort": "file_type:asc,updated_at:desc"})
+        return (d.get("data") or {}).get("list") or []
 
     def rename(self, fid, name):
         if DRY:
             return True
-        q = urllib.parse.urlencode({"pr": "ucpro", "fr": "pc"})
-        try:
-            return self._req("/file/rename?" + q,
-                             {"fid": fid, "file_name": name}).get("code") == 0
-        except Exception:
-            return False
+        d = self._req("/file/rename",
+                      body={"fid": fid, "file_name": name, "format_type": ""},
+                      verbose=True)
+        return d.get("code") == 0
 
     def resolve(self, path):
         fid = "0"
@@ -137,6 +183,7 @@ def tmdb_seasons(tv_id):
 
 
 _EPS_CACHE = {}
+_FAIL = [0]          # 连续改名失败计数，>=2 就直接收工，别把额度耗在超时上
 
 
 def tmdb_episodes(tv_id, season):
@@ -369,8 +416,13 @@ def process_folder(q, dirname, fid):
         if q.rename(f["fid"], new):
             log("  %s [%s] %s -> %s" % ("DRY" if DRY else "OK", why, fn, new))
             done += 1
+            _FAIL[0] = 0
         else:
             log("  FAIL %s" % fn)
+            _FAIL[0] += 1
+            if _FAIL[0] >= 2:
+                log("  改名连续失败 2 次，多半是夸克风控或网络拦截，本次提前结束")
+                break
     return done
 
 
@@ -388,7 +440,14 @@ def main():
         for it in q.ls(rfid):
             if it.get("dir"):
                 total += process_folder(q, it["file_name"], it["fid"])
-    log("完成，共改名 %d 个" % total)
+            if _FAIL[0] >= 2:
+                break
+        if _FAIL[0] >= 2:
+            break
+    if DRY:
+        log("完成（DRY 预览模式），可改名 %d 个，实际未改动任何文件" % total)
+    else:
+        log("完成，共改名 %d 个" % total)
     return 0
 
 
