@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/20 * * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只预览不改名，填 1 开启"
+        required: false
+        default: ""
 
 jobs:
   rename:
@@ -19,4 +24,7 @@ jobs:
       - name: Run rename
         env:
           QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          ROOTS: ${{ vars.QUARK_ROOTS || '/影视' }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: python quark_autorename_cloud.py
