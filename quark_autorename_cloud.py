@@ -77,7 +77,6 @@ class Quark:
 
     def rename(self, fid, name):
         if DRY:
-            log("  [DRY] -> " + name)
             return True
         q = urllib.parse.urlencode({"pr": "ucpro", "fr": "pc"})
         try:
@@ -137,12 +136,20 @@ def tmdb_seasons(tv_id):
     return out
 
 
+_EPS_CACHE = {}
+
+
 def tmdb_episodes(tv_id, season):
+    key = (str(tv_id), int(season))
+    if key in _EPS_CACHE:
+        return _EPS_CACHE[key]
     if TMDB_KEY:
         q = tmdb_q(language="zh-CN")
         d = json.loads(http("https://api.themoviedb.org/3/tv/%s/season/%d?" % (tv_id, season) + q))
-        return [(e["episode_number"], e.get("name") or "", e.get("air_date") or "")
-                for e in d.get("episodes", [])]
+        out = [(e["episode_number"], e.get("name") or "", e.get("air_date") or "")
+               for e in d.get("episodes", [])]
+        _EPS_CACHE[key] = out
+        return out
     html = http("https://www.themoviedb.org/tv/%s/season/%d?language=zh-CN" % (tv_id, season))
     out = []
     for m in re.finditer(r'/tv/%s/season/%d/episode/(\d+)[^>]*>(.*?)</a>'
@@ -157,6 +164,7 @@ def tmdb_episodes(tv_id, season):
             dm2 = re.search(r"(\d{4})-(\d{2})-(\d{2})", tail)
             date = "-".join(dm2.groups()) if dm2 else ""
         out.append((ep, title, date))
+    _EPS_CACHE[key] = out
     return out
 
 
@@ -199,23 +207,74 @@ def season_of(dirname):
     return None
 
 
-def pick_show(show, want_season):
-    cands = tmdb_search(show)
-    if not cands:
+def pick_show(show, want_season, dates, periods):
+    """选剧 + 选季。
+
+    dates   ：文件名里出现的日期集合，例如 {"2026-11-28"}
+    periods ：文件名里出现的期号集合，例如 {"第8期上"}
+
+    规则（按优先级）：
+      1. 目录名里写明了季号 → 直接用（用户显式指定，最可信）
+      2. 拿文件日期比对各季的播出日期，命中最多的那季胜出
+      3. 日期全不中（TMDB 还没更新/文件名无日期）→ 拿期号比对各季的集标题
+      4. 两种信号都为 0 → 放弃，不猜
+    """
+    dates = {d for d in dates if d}
+    periods = {p for p in periods if p}
+
+    if not dates and not periods:
         return None
-    best = None
-    for tid, _n, _y in cands[:4]:
+
+    best = None          # (score, season, tid, why)
+    for tid, _n, _y in tmdb_search(show)[:4]:
         try:
             seasons = tmdb_seasons(tid)
         except Exception:
             continue
-        if not seasons:
+        nums = sorted([s[0] for s in seasons if s[0] > 0], reverse=True)
+        if not nums:
             continue
-        if want_season and want_season in [s[0] for s in seasons]:
-            return tid, want_season
-        if best is None:
-            best = (tid, max(seasons, key=lambda x: x[1] or x[0])[0])
-    return best
+
+        if want_season and want_season in nums:
+            return tid, want_season, "目录指定第%d季" % want_season
+
+        for sn in nums:
+            try:
+                eps = tmdb_episodes(tid, sn)
+            except Exception:
+                continue
+            if not eps:
+                continue
+
+            season_dates = {e[2] for e in eps if e[2]}
+            dh = len(dates & season_dates)
+
+            ph = 0
+            if periods:
+                titles = [e[1].replace(" ", "") for e in eps]
+                for p in periods:
+                    key = p.replace(" ", "")
+                    if any(key in t for t in titles):
+                        ph += 1
+
+            score = dh * 2 + ph          # 日期权重更高
+            better = (score > 0 and (best is None or score > best[0]
+                                     or (score == best[0] and best[2] == tid
+                                         and sn > best[1])))
+            if better:
+                if dh:
+                    why = "日期命中 %d/%d" % (dh, len(dates))
+                else:
+                    why = "期号命中 %d/%d" % (ph, len(periods))
+                best = (score, sn, tid, why)
+            if best and best[0] == len(dates) * 2 + len(periods):
+                break
+        if best and best[0] == len(dates) * 2 + len(periods):
+            break
+
+    if not best:
+        return None
+    return best[2], best[1], best[3]
 
 
 def process_folder(q, dirname, fid):
@@ -239,11 +298,16 @@ def process_folder(q, dirname, fid):
     show = show_name_of(dirname)
     want_season = season_of(dirname)
 
-    picked = pick_show(show, want_season)
+    dates = {file_date(f["file_name"]) for f in todo}
+    dates.discard(None)
+    periods = {file_period(f["file_name"]) for f in todo}
+    periods.discard(None)
+
+    picked = pick_show(show, want_season, dates, periods)
     if not picked:
-        log("[%s] TMDB 搜不到，跳过" % dirname)
+        log("[%s] TMDB 搜不到，或文件名里的日期/期号跟任何一季都对不上，跳过" % dirname)
         return 0
-    tv_id, season = picked
+    tv_id, season, season_why = picked
 
     try:
         eps = tmdb_episodes(tv_id, season)
@@ -255,8 +319,8 @@ def process_folder(q, dirname, fid):
         return 0
 
     by_date = {e[2]: e[0] for e in eps if e[2]}
-    log("[%s] TMDB %s 第%d季，%d 集；待处理 %d 个文件"
-        % (dirname, tv_id, season, len(eps), len(todo)))
+    log("[%s] TMDB %s 第%d季（%s），%d 集；待处理 %d 个文件"
+        % (dirname, tv_id, season, season_why, len(eps), len(todo)))
 
     done, used = 0, set()
     for f in todo:
@@ -303,7 +367,7 @@ def process_folder(q, dirname, fid):
         if new == fn:
             continue
         if q.rename(f["fid"], new):
-            log("  OK [%s] %s -> %s" % (why, fn, new))
+            log("  %s [%s] %s -> %s" % ("DRY" if DRY else "OK", why, fn, new))
             done += 1
         else:
             log("  FAIL %s" % fn)
