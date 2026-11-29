@@ -19,5 +19,4 @@ jobs:
       - name: Run rename
         env:
           QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
-          ROOTS: ${{ vars.QUARK_ROOTS || '/影视' }}
         run: python quark_autorename_cloud.py
